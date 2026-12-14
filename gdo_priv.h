@@ -134,8 +134,10 @@ typedef struct {
 typedef struct {
     uint32_t generation;
     uint32_t id;
+    uint32_t stop_delay_ms;
     bool release;
     bool brake;
+    bool stop;  // A true STOP, distinct from a corrective reversal.
 } gdo_motion_command_t;
 
 typedef struct {

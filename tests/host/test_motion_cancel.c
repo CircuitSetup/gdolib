@@ -156,6 +156,9 @@ static void test_failed_dance_setup_cancels_first_timer(void) {
 
 static void test_sync_timeout_keeps_previous_position_stop(void) {
     partial_open();
+    wait_until(100);
+    run();
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_OPEN), 2);
     gdo_sync_task(NULL); // execute the real failed diagnostic-sync completion
     CHECK(!g_status.synced);
     g_status.synced = true;
@@ -343,14 +346,14 @@ static void fill_queue_after_recovery_press(QueueHandle_t queue, const void *ite
     }
 }
 
-static void test_recovery_release_failure_keeps_recovery_stop(void) {
+static void test_recovery_release_and_stop_survive_queue_pressure(void) {
     partial_close();
     fake_on_queue_send = fill_queue_after_recovery_press;
     opener_sends(6700, GDO_DOOR_STATE_CLOSING);
     opener_sends(8250, GDO_DOOR_STATE_OPENING);
     wait_until(11000);
     run();
-    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_OPEN), 1);
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_OPEN), 2);
     CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_STOP), 4);
 }
 
@@ -460,7 +463,194 @@ static void test_open_cancels_unconfirmed_reverse_timeout(void) {
     CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_STOP), 2);
 }
 
+static int first_action_ms(gdo_door_action_t action) {
+    for (int i = 0; i < fake_tx_count; ++i) {
+        const fake_tx_t *tx = &fake_tx_log[i];
+        if (tx->len != FRAME_SIZE) continue;
+        uint32_t rolling, data;
+        uint64_t fixed;
+        if (decode_wireline(tx->bytes, &rolling, &fixed, &data) == 0 &&
+            (((fixed >> 24) & 0xf00) | (data & 0xff)) == GDO_CMD_DOOR_ACTION &&
+            ((data >> 8) & 15) == action) return tx->at_ms - t0();
+    }
+    return -1;
+}
+
+static void test_stop_cancels_ordinary_start_on_busy_bus(void) {
+    start_v2();
+    opener_sends(0, GDO_DOOR_STATE_CLOSED);
+    run();
+    hold_bus();
+    open_door();
+    add_step(300)->before = stop_door;
+    add_step(600)->before = release_bus;
+    wait_until(2500);
+    run();
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_OPEN), 0);
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_STOP), 0);
+}
+
+static void test_stop_after_full_close_before_feedback(void) {
+    start_v2();
+    opener_sends(0, GDO_DOOR_STATE_OPEN);
+    run();
+    close_door();
+    add_step(220)->before = stop_door;
+    opener_sends(400, GDO_DOOR_STATE_CLOSING);
+    wait_until(1000);
+    run();
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_CLOSE), 2);
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_STOP), 2);
+}
+
+static void test_incomplete_diagnostics_preserve_stop_on_collision(void) {
+    start_v2();
+    g_status.synced = false;
+    opener_sends(0, GDO_DOOR_STATE_OPENING);
+    run();
+    hold_bus();
+    stop_door();
+    add_step(450)->before = release_bus;
+    wait_until(1500);
+    run();
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_STOP), 2);
+}
+
+static void test_partial_motion_timed_from_actual_start(void) {
+    partial_open();
+    hold_bus();
+    add_step(1000)->before = release_bus;
+    opener_sends(1300, GDO_DOOR_STATE_OPENING);
+    wait_until(9300);
+    run();
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_OPEN), 2);
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_STOP), 2);
+    CHECK_EQ(first_action_ms(GDO_DOOR_ACTION_STOP) - first_action_ms(GDO_DOOR_ACTION_OPEN), 7000);
+}
+
+static void congest_before_brake(void) {
+    hold_bus();
+    CHECK_EQ(tx_queue_depth(), 0);
+    for (int i = 0; i < 8; ++i) CHECK_EQ(gdo_light_toggle(), ESP_OK);
+    CHECK_EQ(tx_queue_depth(), 16);
+}
+
+static void test_scheduled_stop_has_capacity_and_priority(void) {
+    partial_open();
+    opener_sends(200, GDO_DOOR_STATE_OPENING);
+    add_step(6550)->before = congest_before_brake;
+    add_step(7200)->before = release_bus;
+    wait_until(9800);
+    run();
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_STOP), 2);
+    CHECK(first_action_ms(GDO_DOOR_ACTION_STOP) < 7400);
+    CHECK_EQ(tx_queue_depth(), 0);
+}
+
+static void test_auto_timeout_keeps_known_v2_protocol(void) {
+    start_gdo((gdo_test_opts_t){0});
+    g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V2;
+    opener_sends(0, GDO_DOOR_STATE_OPENING);
+    run();
+    gdo_sync_task(NULL);
+    CHECK(!g_status.synced);
+    CHECK_EQ(g_status.protocol, GDO_PROTOCOL_SEC_PLUS_V2);
+}
+
+static void stop_during_write(void) {
+    fake_on_uart_write = NULL;
+    stop_door();
+}
+
+static void test_stop_during_start_write(void) {
+    start_v2();
+    opener_sends(0, GDO_DOOR_STATE_CLOSED);
+    run();
+    open_door();
+    fake_on_uart_write = stop_during_write;
+    wait_until(1000);
+    run();
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_OPEN), 2);
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_STOP), 2);
+}
+
+static void test_v1_stop_preserves_light_and_lock_pairs(void) {
+    start_v1();
+    opener_v1(0, V1_CMD_QUERY_DOOR_STATUS, 0x01);
+    run();
+    hold_bus();
+    CHECK_EQ(gdo_light_toggle(), ESP_OK);
+    CHECK_EQ(gdo_lock_toggle(), ESP_OK);
+    add_step(200)->before = stop_door;
+    add_step(450)->before = release_bus;
+    wait_until(2000);
+    run();
+    CHECK_EQ(fake_tx_count, 6);
+    int light = 0, lock = 0;
+    for (int i = 0; i < fake_tx_count; i++) {
+        switch (fake_tx_log[i].bytes[0]) {
+            case V1_CMD_TOGGLE_LIGHT_PRESS: light++; break;
+            case V1_CMD_TOGGLE_LIGHT_RELEASE: light--; break;
+            case V1_CMD_TOGGLE_LOCK_PRESS: lock++; break;
+            case V1_CMD_TOGGLE_LOCK_RELEASE: lock--; break;
+        }
+        CHECK(light >= 0 && lock >= 0);
+    }
+    CHECK_EQ(light, 0);
+    CHECK_EQ(lock, 0);
+}
+
+static void test_status_timestamp_ignores_position_estimates(void) {
+    start_v2();
+    opener_sends(0, GDO_DOOR_STATE_CLOSED);
+    opener_sends(100, GDO_DOOR_STATE_OPENING);
+    opener_sends(300, GDO_DOOR_STATE_OPENING);
+    wait_until(1700);
+    run();
+    CHECK_EQ(g_status.last_status_ms, t0() + 300);
+}
+
+static void test_v1_stationary_feedback_cancels_timed_stop_toggle(void) {
+    start_v1();
+    gdo_set_toggle_only(true);
+    CHECK_EQ(gdo_set_open_duration(10000), ESP_OK);
+    CHECK_EQ(gdo_set_close_duration(10000), ESP_OK);
+    opener_v1(0, V1_CMD_QUERY_DOOR_STATUS, 0x05);
+    run();
+    CHECK_EQ(gdo_door_move_to_target(5000), ESP_OK);
+    opener_v1(200, V1_CMD_QUERY_DOOR_STATUS, 0x01);
+    opener_v1(1200, V1_CMD_QUERY_DOOR_STATUS, 0x00);
+    wait_until(6500);
+    run();
+    int presses = 0;
+    for (int i = 0; i < fake_tx_count; ++i) {
+        presses += fake_tx_log[i].len == 1 && fake_tx_log[i].bytes[0] == V1_CMD_TOGGLE_DOOR_PRESS;
+    }
+    CHECK_EQ(presses, 1);
+}
+
+static void test_current_stop_survives_long_collision(void) {
+    partial_open();
+    opener_sends(200, GDO_DOOR_STATE_OPENING);
+    add_step(6550)->before = hold_bus;
+    add_step(10500)->before = release_bus;
+    wait_until(11500);
+    run();
+    CHECK_EQ(transmitted_action(GDO_DOOR_ACTION_STOP), 2);
+}
+
 RUN_TESTS(
+    TEST(test_v1_stationary_feedback_cancels_timed_stop_toggle),
+    TEST(test_current_stop_survives_long_collision),
+    TEST(test_stop_during_start_write),
+    TEST(test_v1_stop_preserves_light_and_lock_pairs),
+    TEST(test_status_timestamp_ignores_position_estimates),
+    TEST(test_stop_cancels_ordinary_start_on_busy_bus),
+    TEST(test_stop_after_full_close_before_feedback),
+    TEST(test_incomplete_diagnostics_preserve_stop_on_collision),
+    TEST(test_partial_motion_timed_from_actual_start),
+    TEST(test_scheduled_stop_has_capacity_and_priority),
+    TEST(test_auto_timeout_keeps_known_v2_protocol),
     TEST(test_stop_then_open_cancels_old_position_stop),
     TEST(test_full_open_cancels_position_stop_while_already_opening),
     TEST(test_stop_cancels_pending_toggle_dance_while_stopped),
@@ -484,7 +674,7 @@ RUN_TESTS(
     TEST(test_open_cancels_recovery_stop),
     TEST(test_stop_cancels_queued_recovery_reverse),
     TEST(test_failed_replacement_keeps_close_recovery_and_target),
-    TEST(test_recovery_release_failure_keeps_recovery_stop),
+    TEST(test_recovery_release_and_stop_survive_queue_pressure),
     TEST(test_stopped_cancels_queued_recovery_reverse),
     TEST(test_closed_cancels_queued_recovery_reverse),
     TEST(test_late_stopped_preserves_transmitted_recovery_stop),
