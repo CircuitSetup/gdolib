@@ -128,7 +128,7 @@ static uint32_t g_motion_generation;
 static uint32_t g_motion_command_id;
 // A failed replacement must leave the accepted partial move's braking STOP usable.
 static uint32_t g_braking_generation;
-// Opener feedback can lag an already transmitted start.
+// Opener position feedback can lag an already transmitted start.
 static uint32_t g_started_motion_generation;
 // Last status-class obstruction update; anchors the stale STATUS-clear guard.
 static uint32_t g_last_obstruction_time;
@@ -818,6 +818,11 @@ esp_err_t gdo_door_move_to_target(uint32_t target) {
              target / 100.0f, g_status.door_position / 100.0f,
              opening ? "OPEN" : "CLOSE", duration_ms, stop_delay_ms);
 
+    // Route through door_open()/door_close() so toggle-only openers use the
+    // same stop-then-open sequence as a full move. Both helpers set door_target
+    // to 0 or 10000. Restore the partial target once the start is queued.
+    // The clamp in update_door_state() preserves a target that is still ahead
+    // of the door through the OPENING/CLOSING transition.
     const uint32_t generation = cancel_scheduled_door_commands(0);
     err = opening ? door_open(generation, stop_delay_ms) : door_close(generation, stop_delay_ms);
     if (err == ESP_OK) {
@@ -1572,10 +1577,9 @@ static esp_err_t schedule_command(gdo_sched_cmd_args_t *cmd_args, uint32_t time_
 }
 
 /**
- * @brief Secplus V1 only has toggle commands, this function will send a press and schedule a release command
+ * @brief Queues a Security+ V1 light or lock press and schedules its release.
  * @param cmd The command to send to the GDO.
- * @param time_us The time in microseconds to send the command, must be more than 50 microseconds.
- * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full.
+ * @return ESP_OK on success or the error from queue_command() or schedule_command().
 */
 static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd) {
     esp_err_t err = queue_command((gdo_command_t)cmd, 0, 0, 0);
@@ -1599,8 +1603,18 @@ static esp_err_t queue_v1_command(gdo_v1_command_t command) {
     return queue_command((gdo_command_t)command, 0, 0, 0);
 }
 
-// A door press and release are admitted as one operation
-// and share a counter. The main task paces both halves, including V1 releases.
+/**
+ * @brief Encodes and queues a command or a door press and release pair.
+ * @param command The command to send to the GDO.
+ * @param nibble The nibble of the command.
+ * @param byte1 The first byte of the command.
+ * @param byte2 The second byte of the command.
+ * @param motion Door motion details, or NULL for a single command.
+ * @details A door press and release are queued together and share one V2 rolling code.
+ *  The main task paces both halves, including V1 releases.
+ * @return ESP_OK once queued, ESP_ERR_INVALID_STATE if the driver is not initialized,
+ *  ESP_ERR_NO_MEM if there is insufficient queue space, ESP_FAIL if the encoding fails.
+*/
 static esp_err_t enqueue_tx(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2,
                             const gdo_motion_command_t *motion) {
     if (!gdo_tx_queue || !gdo_event_queue) return ESP_ERR_INVALID_STATE;
@@ -1655,6 +1669,16 @@ static esp_err_t enqueue_tx(gdo_command_t command, uint8_t nibble, uint8_t byte1
     return ESP_OK;
 }
 
+/**
+ * @brief Encodes and queues a command to be sent to the GDO.
+ * @param command The command to send to the GDO.
+ * @param nibble The nibble of the command.
+ * @param byte1 The first byte of the command.
+ * @param byte2 The second byte of the command.
+ * @details The command is encoded into a packet and queued to be sent to the GDO.
+ * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the driver is not initialized,
+ *  ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
+*/
 static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2) {
     return enqueue_tx(command, nibble, byte1, byte2, NULL);
 }
@@ -2560,9 +2584,13 @@ inline static esp_err_t get_openings() {
 }
 
 /**
- * @brief Sends a door action command to the GDO.
+ * @brief Queues the press and release for a door action.
  * @param action The action to send to the GDO.
- * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
+ * @param motion_generation Identifies the move, or zero for an independent STOP.
+ * @param stops_motion Whether a corrective action also needs STOP priority.
+ * @param stop_delay_ms Delay from transmission to the scheduled STOP, or zero for no timer.
+ * @return ESP_OK once queued, ESP_ERR_INVALID_STATE if the driver or protocol is unavailable,
+ *  ESP_ERR_NO_MEM if the pair cannot fit, ESP_FAIL if the encoding fails.
 */
 inline static esp_err_t queue_door_action(gdo_door_action_t action, uint32_t motion_generation,
                                    bool stops_motion, uint32_t stop_delay_ms) {
@@ -2581,10 +2609,25 @@ inline static esp_err_t queue_door_action(gdo_door_action_t action, uint32_t mot
     return enqueue_tx(GDO_CMD_DOOR_ACTION, action, 1, 1, &motion);
 }
 
+/**
+ * @brief Sends a door action command to the GDO.
+ * @param action The action to send to the GDO.
+ * @param generation Identifies the move, or zero for an independent STOP.
+ * @param stops_motion Whether a corrective action also needs STOP priority.
+ * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails,
+ *  ESP_ERR_INVALID_STATE if the driver or protocol is unavailable.
+*/
 static esp_err_t send_door_action(gdo_door_action_t action, uint32_t generation, bool stops_motion) {
     return queue_door_action(action, generation, stops_motion, 0);
 }
 
+/**
+ * @brief Starts a move, treating a toggle during motion as a STOP.
+ * @param action The action to send to the GDO.
+ * @param generation Identifies the move.
+ * @param stop_delay_ms Delay from transmission to the scheduled STOP, or zero for no timer.
+ * @return The result of queue_door_action() for the requested action or STOP.
+*/
 static esp_err_t start_door_action(gdo_door_action_t action, uint32_t generation, uint32_t stop_delay_ms) {
     if (action == GDO_DOOR_ACTION_TOGGLE &&
         (g_status.door == GDO_DOOR_STATE_OPENING || g_status.door == GDO_DOOR_STATE_CLOSING)) {
