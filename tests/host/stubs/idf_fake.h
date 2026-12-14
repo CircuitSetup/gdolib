@@ -228,5 +228,6 @@ typedef enum {
 extern fake_idle_t (*fake_on_idle)(uint32_t until_ms);
 /* Called for every item successfully queued, so tests can observe e.g. queued commands. */
 extern void (*fake_on_queue_send)(QueueHandle_t q, const void *item);
+extern void (*fake_on_uart_write)(void);
 
 #endif // IDF_FAKE_H

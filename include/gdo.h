@@ -152,6 +152,7 @@ typedef struct {
     uint32_t remote_id; // Identifier of the last remote that triggered an event
     bool toggle_only; // Used when the door opener only supports the toggle command.
     gdo_door_state_t last_move_direction; // Last move direction
+    uint32_t last_status_ms; // Last decoded door status, including unchanged reports (ESP timer milliseconds)
 } gdo_status_t;
 
 typedef struct {

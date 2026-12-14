@@ -26,6 +26,7 @@ int fake_timer_create_fail_after = -1;
 int fake_uart_flush_count;
 int fake_uart_frames_written;
 void (*fake_on_queue_send)(QueueHandle_t q, const void *item);
+void (*fake_on_uart_write)(void);
 fake_idle_t (*fake_on_idle)(uint32_t until_ms);
 
 static uint32_t s_time_ms;
@@ -304,6 +305,7 @@ int fake_tx_count;
 
 int uart_write_bytes(uart_port_t num, const void *buf, size_t len) {
     (void)num;
+    if (fake_on_uart_write) fake_on_uart_write();
     if (len == 19) {
         fake_uart_frames_written++;
     }
@@ -345,6 +347,7 @@ void fake_reset(void) {
     fake_uart_frames_written = 0;
     fake_tx_count = 0;
     fake_on_queue_send = NULL;
+    fake_on_uart_write = NULL;
     fake_on_idle = NULL;
 }
 

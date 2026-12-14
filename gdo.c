@@ -17,6 +17,7 @@
 
 #include "secplus.h"
 #include "gdo_priv.h"
+#include "freertos/semphr.h"
 #include <string.h>
 
 #define __STDC_FORMAT_MACROS 1
@@ -53,16 +54,15 @@ static bool decode_packet(uint8_t *packet);
 static esp_err_t get_status();
 static esp_err_t get_openings();
 static esp_err_t send_door_action(gdo_door_action_t action, uint32_t motion_generation, bool stops_motion);
-static esp_err_t door_open(uint32_t motion_generation, bool timed);
-static esp_err_t door_close(uint32_t motion_generation);
+static esp_err_t start_door_action(gdo_door_action_t action, uint32_t generation, uint32_t stop_delay_ms);
+static esp_err_t door_open(uint32_t motion_generation, uint32_t stop_delay_ms);
+static esp_err_t door_close(uint32_t motion_generation, uint32_t stop_delay_ms);
 static esp_err_t door_toggle(uint32_t motion_generation);
 static esp_err_t transmit_packet(const gdo_tx_message_t *message);
 static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2);
-static esp_err_t queue_motion_command(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2,
-                                      const gdo_motion_command_t *motion);
 static esp_err_t queue_v1_command(gdo_v1_command_t command);
 static esp_err_t schedule_command(gdo_sched_cmd_args_t *cmd_args, uint32_t time_us);
-static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd, const gdo_motion_command_t *motion);
+static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd);
 static esp_err_t queue_event(gdo_event_t event);
 static void delete_timer(esp_timer_handle_t *timer);
 
@@ -107,7 +107,12 @@ static gdo_config_t g_config;
 static uint32_t g_door_start_moving_ms;
 static TaskHandle_t gdo_main_task_handle;
 static TaskHandle_t gdo_sync_task_handle;
+// Keep one complete STOP outside the ordinary traffic budget.
+#define TX_NORMAL_CAPACITY 16
+#define TX_STOP_RESERVE 2
 static QueueHandle_t gdo_tx_queue;
+static SemaphoreHandle_t tx_mutex;
+static uint32_t defer_before_stop;
 static QueueHandle_t gdo_event_queue;
 static esp_timer_handle_t motion_detect_timer;
 static esp_timer_handle_t door_position_sync_timer;
@@ -123,7 +128,7 @@ static uint32_t g_motion_generation;
 static uint32_t g_motion_command_id;
 // A failed replacement must leave the accepted partial move's braking STOP usable.
 static uint32_t g_braking_generation;
-// Opener position feedback can lag an already transmitted timed/toggle start.
+// Opener feedback can lag an already transmitted start.
 static uint32_t g_started_motion_generation;
 // Last status-class obstruction update; anchors the stale STATUS-clear guard.
 static uint32_t g_last_obstruction_time;
@@ -377,7 +382,12 @@ esp_err_t gdo_init(const gdo_config_t *config) {
         goto fail;
     }
 
-    gdo_tx_queue = xQueueCreate(16, sizeof(gdo_tx_message_t));
+    tx_mutex = xSemaphoreCreateMutex();
+    if (!tx_mutex) {
+        err = ESP_ERR_NO_MEM;
+        goto fail;
+    }
+    gdo_tx_queue = xQueueCreate(TX_NORMAL_CAPACITY + TX_STOP_RESERVE, sizeof(gdo_tx_message_t));
     if (!gdo_tx_queue) {
         err = ESP_ERR_NO_MEM;
         goto fail;
@@ -387,6 +397,10 @@ esp_err_t gdo_init(const gdo_config_t *config) {
     return ESP_OK;
 
 fail:
+    if (tx_mutex) {
+        vSemaphoreDelete(tx_mutex);
+        tx_mutex = NULL;
+    }
     delete_timer(&close_stop_verify_timer);
     delete_timer(&obst_verify_timer);
     delete_timer(&obst_timer);
@@ -445,6 +459,9 @@ esp_err_t gdo_deinit(void) {
     }
 
     vQueueDelete(gdo_tx_queue);
+    vSemaphoreDelete(tx_mutex);
+    tx_mutex = NULL;
+    defer_before_stop = 0;
     gdo_tx_queue = NULL;
 
     if (g_uart_driver_installed) {
@@ -492,6 +509,7 @@ esp_err_t gdo_deinit(void) {
     g_status.remote_id = 0;
     g_status.toggle_only = false;
     g_status.last_move_direction = GDO_DOOR_STATE_UNKNOWN;
+    g_status.last_status_ms = 0;
     portENTER_CRITICAL(&gdo_spinlock);
     g_braking_generation = 0;
     g_started_motion_generation = 0;
@@ -617,12 +635,12 @@ esp_err_t gdo_sync(void) {
 */
 esp_err_t gdo_door_open(void) {
     const uint32_t generation = cancel_scheduled_door_commands(0);
-    const esp_err_t err = door_open(generation, false);
+    const esp_err_t err = door_open(generation, 0);
     finish_motion_command(generation, err);
     return err;
 }
 
-static esp_err_t door_open(uint32_t motion_generation, bool timed) {
+static esp_err_t door_open(uint32_t motion_generation, uint32_t stop_delay_ms) {
     g_status.door_target = 0;
 
     if (g_status.door == GDO_DOOR_STATE_OPENING ||
@@ -634,7 +652,6 @@ static esp_err_t door_open(uint32_t motion_generation, bool timed) {
         // If the door is stopped and the last move was opening, then the toggle command will make the door close.
         // So we need to send a toggle command to stop, then toggle again to open.
         if (g_status.door == GDO_DOOR_STATE_STOPPED && g_status.last_move_direction == GDO_DOOR_STATE_OPENING) {
-            timed = true;
             gdo_sched_cmd_args_t args = {
                 .cmd = (uint32_t)GDO_DOOR_ACTION_TOGGLE,
                 .door_cmd = true,
@@ -654,10 +671,10 @@ static esp_err_t door_open(uint32_t motion_generation, bool timed) {
             }
         }
 
-        return door_toggle(timed ? motion_generation : 0);
+        return start_door_action(GDO_DOOR_ACTION_TOGGLE, motion_generation, stop_delay_ms);
     }
 
-    return send_door_action(GDO_DOOR_ACTION_OPEN, timed ? motion_generation : 0, false);
+    return start_door_action(GDO_DOOR_ACTION_OPEN, motion_generation, stop_delay_ms);
 }
 
 /**
@@ -666,12 +683,12 @@ static esp_err_t door_open(uint32_t motion_generation, bool timed) {
 */
 esp_err_t gdo_door_close(void) {
     const uint32_t generation = cancel_scheduled_door_commands(0);
-    const esp_err_t err = door_close(0);
+    const esp_err_t err = door_close(generation, 0);
     finish_motion_command(generation, err);
     return err;
 }
 
-static esp_err_t door_close(uint32_t motion_generation) {
+static esp_err_t door_close(uint32_t motion_generation, uint32_t stop_delay_ms) {
     g_status.door_target = 10000;
 
     if (g_status.door == GDO_DOOR_STATE_CLOSING ||
@@ -680,10 +697,10 @@ static esp_err_t door_close(uint32_t motion_generation) {
     }
 
     if (g_status.toggle_only) {
-        return door_toggle(motion_generation);
+        return start_door_action(GDO_DOOR_ACTION_TOGGLE, motion_generation, stop_delay_ms);
     }
 
-    return send_door_action(GDO_DOOR_ACTION_CLOSE, motion_generation, false);
+    return start_door_action(GDO_DOOR_ACTION_CLOSE, motion_generation, stop_delay_ms);
 }
 
 /**
@@ -691,8 +708,8 @@ static esp_err_t door_close(uint32_t motion_generation) {
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
 esp_err_t gdo_door_stop(void) {
-    const bool start_transmitted = motion_start_transmitted();
     const uint32_t generation = cancel_scheduled_door_commands(0);
+    const bool start_transmitted = motion_start_transmitted();
     esp_err_t err = ESP_OK;
     if (g_status.door == GDO_DOOR_STATE_OPENING || g_status.door == GDO_DOOR_STATE_CLOSING || start_transmitted) {
         err = send_door_action(GDO_DOOR_ACTION_STOP, 0, false);
@@ -707,7 +724,7 @@ esp_err_t gdo_door_stop(void) {
 */
 esp_err_t gdo_door_toggle(void) {
     const uint32_t generation = cancel_scheduled_door_commands(0);
-    const esp_err_t err = door_toggle(0);
+    const esp_err_t err = door_toggle(generation);
     finish_motion_command(generation, err);
     return err;
 }
@@ -801,44 +818,24 @@ esp_err_t gdo_door_move_to_target(uint32_t target) {
              target / 100.0f, g_status.door_position / 100.0f,
              opening ? "OPEN" : "CLOSE", duration_ms, stop_delay_ms);
 
-    gdo_sched_cmd_args_t args = {
-        .cmd = (uint32_t)GDO_DOOR_ACTION_STOP,
-        .door_cmd = true,
-        .motion_generation = cancel_scheduled_door_commands(0),
-    };
-    err = schedule_command(&args, stop_delay_ms * 1000);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    // Route through gdo_door_open()/gdo_door_close() so toggle-only / Sec+ v1
-    // openers get the stop-then-open dance for free. Both primitives set
-    // door_target to 0 or 10000; we override with the partial target afterward.
-    // The clamp at update_door_state() only fires when target is in the
-    // *opposite* direction of motion, so the partial target is preserved
-    // through the OPENING/CLOSING transition.
-    err = opening ? door_open(args.motion_generation, true) : door_close(args.motion_generation);
+    const uint32_t generation = cancel_scheduled_door_commands(0);
+    err = opening ? door_open(generation, stop_delay_ms) : door_close(generation, stop_delay_ms);
     if (err == ESP_OK) {
         g_status.door_target = target;
         portENTER_CRITICAL(&gdo_spinlock);
-        if (g_motion_generation == args.motion_generation) g_braking_generation = args.motion_generation;
+        if (g_motion_generation == generation) g_braking_generation = generation;
         portEXIT_CRITICAL(&gdo_spinlock);
         if (!opening && g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
             esp_timer_stop(close_stop_verify_timer);
-            g_close_stop_generation = args.motion_generation;
+            g_close_stop_generation = generation;
             g_close_stop_target = target;
             g_close_stop_verifying = false;
             g_close_reversing = false;
             g_close_reverse_id = 0;
             g_close_reverse_sent = false;
-            err = esp_timer_start_once(close_stop_verify_timer,
-                                      (uint64_t)(stop_delay_ms + MOVE_TO_TARGET_CLOSE_STOP_VERIFY_MS) * 1000);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to schedule close STOP verification: %s", esp_err_to_name(err));
-            }
         }
     } else {
-        cancel_scheduled_door_commands(args.motion_generation);
+        cancel_scheduled_door_commands(generation);
     }
     return err;
 }
@@ -855,7 +852,7 @@ esp_err_t gdo_light_on(void) {
     }
 
     if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LIGHT_PRESS, NULL);
+        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LIGHT_PRESS);
     }
 
     err = queue_command(GDO_CMD_LIGHT, GDO_LIGHT_ACTION_ON, 0, 0);
@@ -878,7 +875,7 @@ esp_err_t gdo_light_off(void) {
     }
 
     if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LIGHT_PRESS, NULL);
+        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LIGHT_PRESS);
     }
 
     err = queue_command(GDO_CMD_LIGHT, GDO_LIGHT_ACTION_OFF, 0, 0);
@@ -898,7 +895,7 @@ esp_err_t gdo_light_toggle(void) {
     esp_err_t err = ESP_OK;
 
     if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LIGHT_PRESS, NULL);
+        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LIGHT_PRESS);
     }
 
     err = queue_command(GDO_CMD_LIGHT, GDO_LIGHT_ACTION_TOGGLE, 0, 0);
@@ -919,7 +916,7 @@ esp_err_t gdo_lock(void) {
     }
 
     if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS, NULL);
+        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
     }
 
     return queue_command(GDO_CMD_LOCK, GDO_LOCK_ACTION_LOCK, 0, 0);
@@ -935,7 +932,7 @@ esp_err_t gdo_unlock(void) {
     }
 
     if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS, NULL);
+        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
     }
 
     return queue_command(GDO_CMD_LOCK, GDO_LOCK_ACTION_UNLOCK, 0, 0);
@@ -948,7 +945,7 @@ esp_err_t gdo_unlock(void) {
 */
 esp_err_t gdo_toggle_lock(void) {
     if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS, NULL);
+        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_LOCK_PRESS);
     }
 
     return queue_command(GDO_CMD_LOCK, GDO_LOCK_ACTION_TOGGLE, 0, 0);
@@ -1331,7 +1328,10 @@ done:
         if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
             g_status.toggle_only = true;
         }
-    } else if (!g_protocol_forced) {
+    } else if (!g_protocol_forced &&
+               !(g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2 && g_status.door != GDO_DOOR_STATE_UNKNOWN &&
+                 g_status.learn != GDO_LEARN_STATE_MAX)) {
+        // Missing accessory data does not invalidate the wire format of a decoded V2 STATUS.
         g_status.protocol = 0;
     }
 
@@ -1499,7 +1499,10 @@ static void scheduled_cmd_timer_cb(void* arg) {
         if (args->door_cmd && motion_command_is_current(args->motion_generation, args->cmd == GDO_DOOR_ACTION_STOP)) {
             ESP_LOGI(TAG, "Scheduled door action %" PRIu32 " firing at %.2f%%",
                      args->cmd, g_status.door_position / 100.0f);
-            send_door_action((gdo_door_action_t)args->cmd, args->motion_generation, args->stops_motion);
+            const esp_err_t err = send_door_action((gdo_door_action_t)args->cmd, args->motion_generation, args->stops_motion);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to queue scheduled door action: %s", esp_err_to_name(err));
+            }
         } else if (!args->door_cmd) {
             queue_command((gdo_command_t)args->cmd, args->nibble, args->byte1, args->byte2);
         }
@@ -1574,8 +1577,8 @@ static esp_err_t schedule_command(gdo_sched_cmd_args_t *cmd_args, uint32_t time_
  * @param time_us The time in microseconds to send the command, must be more than 50 microseconds.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full.
 */
-static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd, const gdo_motion_command_t *motion) {
-    esp_err_t err = queue_motion_command((gdo_command_t)cmd, 0, 0, 0, motion);
+static esp_err_t gdo_v1_toggle_cmd(gdo_v1_command_t cmd) {
+    esp_err_t err = queue_command((gdo_command_t)cmd, 0, 0, 0);
     if (err == ESP_OK) {
         gdo_sched_cmd_args_t args = {
             .cmd = (uint32_t)cmd + 1, // release is always 1 higher than press
@@ -1596,56 +1599,92 @@ static esp_err_t queue_v1_command(gdo_v1_command_t command) {
     return queue_command((gdo_command_t)command, 0, 0, 0);
 }
 
-/**
- * @brief Encodes and queues a command to be sent to the GDO.
- * @param command The command to send to the GDO.
- * @param nibble The nibble of the command.
- * @param byte1 The first byte of the command.
- * @param byte2 The second byte of the command.
- * @details The command is encoded into a packet and queued to be sent to the GDO.
- * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the driver is not initialized,
- *  ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
-*/
-static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2) {
-    return queue_motion_command(command, nibble, byte1, byte2, NULL);
-}
-
-static esp_err_t queue_motion_command(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2,
-                                      const gdo_motion_command_t *motion) {
-    if (!gdo_tx_queue || !gdo_event_queue) {
-        return ESP_ERR_INVALID_STATE;
+// A door press and release are admitted as one operation
+// and share a counter. The main task paces both halves, including V1 releases.
+static esp_err_t enqueue_tx(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2,
+                            const gdo_motion_command_t *motion) {
+    if (!gdo_tx_queue || !gdo_event_queue) return ESP_ERR_INVALID_STATE;
+    const bool priority = motion && motion->brake;
+    const unsigned count = motion ? 2 : 1;
+    const unsigned limit = TX_NORMAL_CAPACITY + (priority ? TX_STOP_RESERVE : 0);
+    xSemaphoreTake(tx_mutex, portMAX_DELAY);
+    const unsigned waiting = uxQueueMessagesWaiting(gdo_tx_queue);
+    if (waiting + count > limit) {
+        xSemaphoreGive(tx_mutex);
+        return ESP_ERR_NO_MEM;
     }
 
     const gdo_protocol_type_t protocol = g_status.protocol;
-    gdo_tx_message_t message = {
-        .cmd = command,
-        .sent_ms = esp_timer_get_time() / 1000,
-        .secplus_v2 = protocol == GDO_PROTOCOL_SEC_PLUS_V2,
-    };
-    if (motion) message.motion = *motion;
-
-    if (message.secplus_v2) {
-        uint64_t cmd = command;
-        uint64_t fixed = ((cmd & ~0xff) << 24) | g_status.client_id;
-        uint32_t data = ((uint32_t)byte2 << 24) | ((uint32_t)byte1 << 16) |
-                        ((uint32_t)nibble << 8) | (cmd & 0xff);
-
-        if (encode_wireline(g_status.rolling_code, fixed, data, message.packet) != 0) {
-            return ESP_FAIL;
+    gdo_tx_message_t messages[2] = {0};
+    for (unsigned i = 0; i < count; i++) {
+        gdo_tx_message_t *m = &messages[i];
+        m->secplus_v2 = protocol == GDO_PROTOCOL_SEC_PLUS_V2;
+        m->sent_ms = esp_timer_get_time() / 1000;
+        m->cmd = command;
+        if (motion) {
+            m->motion = *motion;
+            m->motion.release = i != 0;
+            if (!m->secplus_v2) m->cmd = (gdo_command_t)(V1_CMD_TOGGLE_DOOR_PRESS + i);
         }
-    } else {
-        message.packet[0] = command;
+        if (m->secplus_v2) {
+            const uint64_t fixed = ((uint64_t)(command & ~0xff) << 24) | g_status.client_id;
+            const uint32_t data = ((uint32_t)byte2 << 24) | ((uint32_t)(i ? 0 : byte1) << 16) |
+                                  ((uint32_t)nibble << 8) | (command & 0xff);
+            if (encode_wireline(g_status.rolling_code, fixed, data, m->packet) != 0) {
+                xSemaphoreGive(tx_mutex);
+                return ESP_FAIL;
+            }
+        } else {
+            m->packet[0] = m->cmd;
+        }
+        print_buffer(protocol, m->packet, true);
     }
 
-    print_buffer(protocol, message.packet, true);
-    if (xQueueSendToBack(gdo_tx_queue, &message, 0) == pdFALSE) {
-        return ESP_ERR_NO_MEM;
+    if (messages[0].secplus_v2) g_status.rolling_code = (g_status.rolling_code + 1U) & GDO_ROLLING_CODE_MAX;
+    if (priority) defer_before_stop = waiting;
+    for (unsigned i = 0; i < count; i++) {
+        if (xQueueSendToBack(gdo_tx_queue, &messages[i], 0) != pdTRUE) {
+            xSemaphoreGive(tx_mutex);
+            return ESP_ERR_NO_MEM;
+        }
     }
-    if (message.secplus_v2) {
-        g_status.rolling_code = (g_status.rolling_code + 1U) & GDO_ROLLING_CODE_MAX;
-    }
+    xSemaphoreGive(tx_mutex);
 
-    return queue_event((gdo_event_t){GDO_EVENT_TX_PENDING});
+    // A full event queue already wakes the main loop, which checks TX depth after every event.
+    queue_event((gdo_event_t){GDO_EVENT_TX_PENDING});
+    return ESP_OK;
+}
+
+static esp_err_t queue_command(gdo_command_t command, uint8_t nibble, uint8_t byte1, uint8_t byte2) {
+    return enqueue_tx(command, nibble, byte1, byte2, NULL);
+}
+
+// Let a brake pass ordinary traffic without overtaking a door-button release.
+// Re-encode deferred V2 commands so their counters still increase on the wire.
+static bool dequeue_tx(gdo_tx_message_t *message) {
+    xSemaphoreTake(tx_mutex, portMAX_DELAY);
+    bool found;
+    while ((found = xQueueReceive(gdo_tx_queue, message, 0) == pdTRUE)) {
+        if (!defer_before_stop) break;
+        --defer_before_stop;
+        if (message->motion.id || message->motion.brake) break;
+        if (message->secplus_v2) {
+            uint32_t rolling, data;
+            uint64_t fixed;
+            if (decode_wireline(message->packet, &rolling, &fixed, &data) != 0 ||
+                encode_wireline(g_status.rolling_code, fixed, data, message->packet) != 0) {
+                ESP_LOGE(TAG, "Failed to defer queued command");
+                continue;
+            }
+            g_status.rolling_code = (g_status.rolling_code + 1U) & GDO_ROLLING_CODE_MAX;
+        } else if (message->cmd >= (gdo_command_t)V1_CMD_TOGGLE_DOOR_PRESS &&
+                   message->cmd < (gdo_command_t)V1_CMD_TOGGLE_MAX) {
+            break;
+        }
+        xQueueSendToBack(gdo_tx_queue, message, 0);
+    }
+    xSemaphoreGive(tx_mutex);
+    return found;
 }
 
 /**
@@ -1884,6 +1923,49 @@ static bool decode_packet(uint8_t *packet) {
     return true;
 }
 
+// Stop must either invalidate a queued start or observe it in flight before the UART write.
+static bool begin_motion_tx(const gdo_motion_command_t *motion, uint32_t last_press) {
+    if (!motion->id) return true;
+    if (motion->release) return motion->id == last_press;
+    portENTER_CRITICAL(&gdo_spinlock);
+    const bool current = !motion->generation || motion->generation == g_motion_generation ||
+                         (motion->brake && motion->generation == g_braking_generation);
+    const bool reverse = motion->id == g_close_reverse_id;
+    // A v1 Stop is a toggle. Terminal feedback while waiting for the bus
+    // invalidates it, or it would start the door again.
+    const bool moving = g_started_motion_generation != 0 || g_status.door == GDO_DOOR_STATE_OPENING ||
+                        g_status.door == GDO_DOOR_STATE_CLOSING;
+    const bool allowed = current && (!reverse || g_close_reversing) && (!motion->stop || moving);
+    if (allowed && (!motion->brake || reverse)) g_started_motion_generation = motion->generation;
+    portEXIT_CRITICAL(&gdo_spinlock);
+    return allowed;
+}
+
+// The bus can stay busy for longer than the planned move. Start both clocks at the wire.
+static void motion_transmitted(const gdo_motion_command_t *motion) {
+    if (motion->stop_delay_ms) {
+        gdo_sched_cmd_args_t args = {
+            .cmd = (uint32_t)GDO_DOOR_ACTION_STOP,
+            .door_cmd = true,
+            .motion_generation = motion->generation,
+        };
+        if (schedule_command(&args, motion->stop_delay_ms * 1000) != ESP_OK &&
+            motion_command_is_current(motion->generation, true)) {
+            ESP_LOGE(TAG, "Failed to schedule motion STOP, stopping immediately");
+            if (send_door_action(GDO_DOOR_ACTION_STOP, motion->generation, false) != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to queue immediate STOP");
+            }
+        }
+    } else if (motion->brake && motion->generation != 0 &&
+               motion->generation == g_close_stop_generation && !g_close_reversing &&
+               g_status.door == GDO_DOOR_STATE_CLOSING && !g_close_reverse_sent) {
+        esp_timer_stop(close_stop_verify_timer);
+        if (esp_timer_start_once(close_stop_verify_timer, MOVE_TO_TARGET_CLOSE_STOP_VERIFY_MS * 1000) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to schedule close STOP verification");
+        }
+    }
+}
+
 /**
  * @brief Main task that handles all the events from the UART and other tasks.
 */
@@ -2037,7 +2119,7 @@ static void gdo_main_task(void* arg) {
 
                     while(rx_pending) {
                         int bytes_read = uart_read_bytes(g_config.uart_num, rx_buffer, GDO_PACKET_SIZE, 0);
-                        if (bytes_read == GDO_PACKET_SIZE) {
+                        if (bytes_read == (int)GDO_PACKET_SIZE) {
                             // check for the GDO packet start (0x55 0x01 0x00)
                             if (memcmp(rx_buffer, "\x55\x01\x00", 3) != 0) {
                                 ESP_LOGE(TAG, "RX data signature error: 0x%02x%02x%02x", rx_buffer[0], rx_buffer[1], rx_buffer[2]);
@@ -2137,9 +2219,9 @@ static void gdo_main_task(void* arg) {
                 }
 
                 if (rx_pending || (!!gpio_get_level(g_config.uart_rx_pin) == g_config.invert_uart)) {
-                    // If not synced yet just delete the message as the sync loop will resend it
-                    if (!g_status.synced) {
-                        xQueueReceive(gdo_tx_queue, &tx_message, 0);
+                    // Only pre-detection polling is disposable. Controls can be active during diagnostics.
+                    if (!g_status.synced && g_status.door == GDO_DOOR_STATE_UNKNOWN) {
+                        dequeue_tx(&tx_message);
                         break;
                     }
 
@@ -2151,24 +2233,27 @@ static void gdo_main_task(void* arg) {
                 }
 
                 err = ESP_OK;
-                if (xQueueReceive(gdo_tx_queue, &tx_message, 0) == pdTRUE) {
+                if (dequeue_tx(&tx_message)) {
                     // Auto-detection can change the wire format with polls still queued.
                     if (tx_message.secplus_v2 != (g_status.protocol == GDO_PROTOCOL_SEC_PLUS_V2)) {
                         break;
                     }
-                    if (tx_message.motion.generation != 0 &&
-                        (!motion_command_is_current(tx_message.motion.generation, tx_message.motion.brake) ||
-                         (tx_message.motion.id == g_close_reverse_id && !g_close_reversing)) &&
-                        !(tx_message.motion.release && tx_message.motion.id == last_scheduled_door_press)) {
-                        break;
-                    }
-                    if (now - tx_message.sent_ms > 3000) {
+                    if (now - tx_message.sent_ms > 3000 && !tx_message.motion.release && !tx_message.motion.stop) {
                         err = ESP_ERR_TIMEOUT;
+                    } else if (!begin_motion_tx(&tx_message.motion, last_scheduled_door_press)) {
+                        break;
                     } else {
                         uint8_t retry_count = 2;
                         do {
                             err = transmit_packet(&tx_message);
                         } while (err != ESP_OK && --retry_count);
+                        if (err != ESP_OK && tx_message.motion.id && !tx_message.motion.release) {
+                            portENTER_CRITICAL(&gdo_spinlock);
+                            if (g_started_motion_generation == tx_message.motion.generation) {
+                                g_started_motion_generation = 0;
+                            }
+                            portEXIT_CRITICAL(&gdo_spinlock);
+                        }
                     }
                 } else {
                     ESP_LOGE(TAG, "TX queue empty, no message to send.");
@@ -2184,18 +2269,17 @@ static void gdo_main_task(void* arg) {
                              cmd_to_string(tx_message.cmd) : v1_cmd_to_string(tx_message.cmd));
                     last_tx_time = esp_timer_get_time() / 1000;
                     if (!tx_message.motion.release) {
+                        motion_transmitted(&tx_message.motion);
                         const bool recovery_reverse = tx_message.motion.id != 0 &&
                                                       tx_message.motion.id == g_close_reverse_id;
                         if (recovery_reverse) g_close_reverse_sent = true;
                         portENTER_CRITICAL(&gdo_spinlock);
                         if (tx_message.motion.brake && !recovery_reverse) {
                             g_started_motion_generation = 0;
-                        } else if (tx_message.motion.generation != 0) {
-                            g_started_motion_generation = tx_message.motion.generation;
                         }
                         portEXIT_CRITICAL(&gdo_spinlock);
                     }
-                    if (tx_message.motion.generation != 0) {
+                    if (tx_message.motion.id != 0) {
                         // A superseding command must not leave a press already sent on the bus held down.
                         last_scheduled_door_press = tx_message.motion.release ? 0 : tx_message.motion.id;
                     }
@@ -2279,6 +2363,11 @@ static void update_door_state(const gdo_door_state_t door_state) {
         return;
     }
 
+    if (door_state != GDO_DOOR_STATE_UNKNOWN) {
+        portENTER_CRITICAL(&gdo_spinlock);
+        g_status.last_status_ms = esp_timer_get_time() / 1000;
+        portEXIT_CRITICAL(&gdo_spinlock);
+    }
     if (door_state == g_status.door) {
         return;
     }
@@ -2475,36 +2564,33 @@ inline static esp_err_t get_openings() {
  * @param action The action to send to the GDO.
  * @return ESP_OK on success, ESP_ERR_NO_MEM if the queue is full, ESP_FAIL if the encoding fails.
 */
-inline static esp_err_t send_door_action(gdo_door_action_t action, uint32_t motion_generation, bool stops_motion) {
-    esp_err_t err = ESP_OK;
+inline static esp_err_t queue_door_action(gdo_door_action_t action, uint32_t motion_generation,
+                                   bool stops_motion, uint32_t stop_delay_ms) {
+    if (!g_status.protocol || g_status.protocol >= GDO_PROTOCOL_MAX) return ESP_ERR_INVALID_STATE;
     gdo_motion_command_t motion = {.generation = motion_generation,
-                                   .brake = action == GDO_DOOR_ACTION_STOP || stops_motion};
-    if (motion_generation != 0) {
-        portENTER_CRITICAL(&gdo_spinlock);
-        if (++g_motion_command_id == 0) ++g_motion_command_id;
-        motion.id = g_motion_command_id;
-        portEXIT_CRITICAL(&gdo_spinlock);
-        if (stops_motion && g_close_reversing && motion_generation == g_close_stop_generation) {
-            g_close_reverse_id = motion.id;
-        }
+                                   .stop_delay_ms = stop_delay_ms,
+                                   .brake = action == GDO_DOOR_ACTION_STOP || stops_motion,
+                                   .stop = action == GDO_DOOR_ACTION_STOP};
+    portENTER_CRITICAL(&gdo_spinlock);
+    if (++g_motion_command_id == 0) ++g_motion_command_id;
+    motion.id = g_motion_command_id;
+    portEXIT_CRITICAL(&gdo_spinlock);
+    if (stops_motion && g_close_reversing && motion_generation == g_close_stop_generation) {
+        g_close_reverse_id = motion.id;
     }
-    if (g_status.protocol & GDO_PROTOCOL_SEC_PLUS_V1) {
-        return gdo_v1_toggle_cmd(V1_CMD_TOGGLE_DOOR_PRESS, &motion);
-    } else {
-        uint32_t rolling_code = g_status.rolling_code;
-        err = queue_motion_command(GDO_CMD_DOOR_ACTION, action, 1, 1, &motion);
-        if (err == ESP_OK) {
-            uint32_t next_rolling_code = g_status.rolling_code;
-            g_status.rolling_code = rolling_code;
-            motion.release = true;
-            err = queue_motion_command(GDO_CMD_DOOR_ACTION, action, 0, 1, &motion);
-            if (err != ESP_OK) {
-                g_status.rolling_code = next_rolling_code;
-            }
-        }
-    }
+    return enqueue_tx(GDO_CMD_DOOR_ACTION, action, 1, 1, &motion);
+}
 
-    return err;
+static esp_err_t send_door_action(gdo_door_action_t action, uint32_t generation, bool stops_motion) {
+    return queue_door_action(action, generation, stops_motion, 0);
+}
+
+static esp_err_t start_door_action(gdo_door_action_t action, uint32_t generation, uint32_t stop_delay_ms) {
+    if (action == GDO_DOOR_ACTION_TOGGLE &&
+        (g_status.door == GDO_DOOR_STATE_OPENING || g_status.door == GDO_DOOR_STATE_CLOSING)) {
+        return send_door_action(GDO_DOOR_ACTION_STOP, generation, false);
+    }
+    return queue_door_action(action, generation, false, stop_delay_ms);
 }
 
 /**
