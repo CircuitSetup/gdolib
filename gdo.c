@@ -244,6 +244,24 @@ static void delete_timer(esp_timer_handle_t *timer) {
     *timer = NULL;
 }
 
+// A reset pulls TX high, which looks like a button press on an inverted line.
+static esp_err_t park_uart_tx(void) {
+    const gpio_num_t tx = g_config.uart_tx_pin;
+    const uint32_t idle = g_config.invert_uart ? 0 : 1;
+    esp_err_t result = gpio_set_pull_mode(tx, idle ? GPIO_PULLUP_ONLY : GPIO_PULLDOWN_ONLY);
+    esp_err_t err = gpio_set_level(tx, idle);
+    if (err == ESP_OK) {
+        err = gpio_set_direction(tx, GPIO_MODE_OUTPUT);
+    }
+    return result == ESP_OK ? err : result;
+}
+
+static void clear_sync_data(void) {
+    g_status.door = GDO_DOOR_STATE_UNKNOWN;
+    g_status.openings = 0;
+    g_openings_known = false;
+    memset(&g_status.paired_devices, GDO_PAIRED_DEVICE_COUNT_UNKNOWN, sizeof(g_status.paired_devices));
+}
 
 /******************************* PUBLIC API FUNCTIONS **********************************/
 
@@ -363,11 +381,9 @@ esp_err_t gdo_init(const gdo_config_t *config) {
         goto fail;
     }
 
-    if (g_config.invert_uart) {
-        err = uart_set_line_inverse(g_config.uart_num, UART_SIGNAL_RXD_INV | UART_SIGNAL_TXD_INV);
-        if (err != ESP_OK) {
-            goto fail;
-        }
+    err = uart_set_line_inverse(g_config.uart_num, g_config.invert_uart ? UART_SIGNAL_RXD_INV | UART_SIGNAL_TXD_INV : 0);
+    if (err != ESP_OK) {
+        goto fail;
     }
 
     err = uart_set_pin(g_config.uart_num, g_config.uart_tx_pin, g_config.uart_rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
@@ -414,7 +430,7 @@ fail:
         gpio_reset_pin(g_config.obst_in_pin);
     }
     if (uart_pins_configured) {
-        gpio_reset_pin(g_config.uart_tx_pin);
+        park_uart_tx();
         gpio_reset_pin(g_config.uart_rx_pin);
     }
     return err;
@@ -422,6 +438,7 @@ fail:
 
 /**
  * @brief Stops and deletes the GDO driver and resets all state values to defaults.
+ * The TX pin is left driven at the UART idle level so that the opener doesn't see a button press.
  * @return ESP_OK on success, ESP_ERR_INVALID_STATE if the driver is not initialized.
 */
 esp_err_t gdo_deinit(void) {
@@ -464,13 +481,24 @@ esp_err_t gdo_deinit(void) {
     defer_before_stop = 0;
     gdo_tx_queue = NULL;
 
+    err = park_uart_tx();
+    if (result == ESP_OK && err != ESP_OK) {
+        result = err;
+    }
     if (g_uart_driver_installed) {
         err = uart_driver_delete(g_config.uart_num);
         if (result == ESP_OK && err != ESP_OK) {
             result = err;
         }
         g_uart_driver_installed = false;
+
+        // IDF 5.4+ disables TX during deletion. The idle pull covers the gap.
+        err = gpio_set_direction(g_config.uart_tx_pin, GPIO_MODE_OUTPUT);
+        if (result == ESP_OK && err != ESP_OK) {
+            result = err;
+        }
     }
+    // The UART driver owns this queue and frees it in uart_driver_delete().
     gdo_event_queue = NULL;
 
     g_close_stop_verifying = false;
@@ -484,7 +512,7 @@ esp_err_t gdo_deinit(void) {
     g_smart_panel_timed_out = false;
     g_status.synced = false;
     g_status.protocol = 0;
-    g_status.door = GDO_DOOR_STATE_UNKNOWN;
+    clear_sync_data();
     g_status.light = GDO_LIGHT_STATE_MAX;
     g_status.lock = GDO_LOCK_STATE_MAX;
     g_status.motion = GDO_MOTION_STATE_MAX;
@@ -493,12 +521,6 @@ esp_err_t gdo_deinit(void) {
     g_status.button = GDO_BUTTON_STATE_MAX;
     g_status.battery = GDO_BATT_STATE_UNKNOWN;
     g_status.learn = GDO_LEARN_STATE_MAX;
-    g_status.paired_devices.total_remotes = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.paired_devices.total_keypads = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.paired_devices.total_wall_controls = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.paired_devices.total_accessories = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.paired_devices.total_all = GDO_PAIRED_DEVICE_COUNT_UNKNOWN;
-    g_status.openings = 0;
     g_status.ttc_seconds = 0;
     g_status.open_ms = 0;
     g_status.close_ms = 0;
@@ -514,7 +536,6 @@ esp_err_t gdo_deinit(void) {
     g_braking_generation = 0;
     g_started_motion_generation = 0;
     portEXIT_CRITICAL(&gdo_spinlock);
-    g_openings_known = false;
     g_obst_confirmed = false;
     g_obst_trailing_edge_pending = false;
     g_last_obstruction_time = 0;
@@ -524,11 +545,6 @@ esp_err_t gdo_deinit(void) {
     g_tx_delay_ms = 50;
     g_event_callback = NULL;
     g_user_cb_arg = NULL;
-
-    err = gpio_reset_pin(g_config.uart_tx_pin);
-    if (result == ESP_OK && err != ESP_OK) {
-        result = err;
-    }
 
     err = gpio_reset_pin(g_config.uart_rx_pin);
     if (result == ESP_OK && err != ESP_OK) {
@@ -1338,6 +1354,8 @@ done:
                  g_status.learn != GDO_LEARN_STATE_MAX)) {
         // Missing accessory data does not invalidate the wire format of a decoded V2 STATUS.
         g_status.protocol = 0;
+        // A stale door state would be mistaken for a V1 panel on the next detection.
+        clear_sync_data();
     }
 
     queue_event((gdo_event_t){GDO_EVENT_SYNC_COMPLETE});
@@ -2050,10 +2068,7 @@ static void gdo_main_task(void* arg) {
                 // otherwise stay non-zero and hold every sync command in the collision check.
                 rx_pending = 0;
                 g_status.synced = false;
-                g_status.door = GDO_DOOR_STATE_UNKNOWN;
-                g_status.openings = 0;
-                g_openings_known = false;
-                memset(&g_status.paired_devices, GDO_PAIRED_DEVICE_COUNT_UNKNOWN, sizeof(g_status.paired_devices));
+                clear_sync_data();
                 err = gdo_sync();
                 if (err != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to start resync: %s", esp_err_to_name(err));
