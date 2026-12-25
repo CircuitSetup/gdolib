@@ -63,15 +63,11 @@ static void test_init_pulls_rx_up_on_cold_boot_and_reinit(void) {
         config.uart_rx_pin = rx_pins[i];
         config.invert_uart = i == 0;
         for (unsigned boot = 0; boot < 2; ++boot) {
-            fake_gpio_pullup[config.uart_rx_pin] = false;
-            fake_gpio_pulldown[config.uart_rx_pin] = boot != 0;
-            fake_gpio_pullup[config.uart_tx_pin] = false;
-            fake_gpio_pulldown[config.uart_tx_pin] = true;
+            fake_gpio[config.uart_rx_pin].pull = boot ? GPIO_PULLDOWN_ONLY : GPIO_FLOATING;
+            fake_gpio[config.uart_tx_pin].pull = GPIO_PULLDOWN_ONLY;
             CHECK_EQ(gdo_init(&config), ESP_OK);
-            CHECK(fake_gpio_pullup[config.uart_rx_pin]);
-            CHECK(!fake_gpio_pulldown[config.uart_rx_pin]);
-            CHECK(!fake_gpio_pullup[config.uart_tx_pin]);
-            CHECK(fake_gpio_pulldown[config.uart_tx_pin]);
+            CHECK_EQ(fake_gpio[config.uart_rx_pin].pull, GPIO_PULLUP_ONLY);
+            CHECK_EQ(fake_gpio[config.uart_tx_pin].pull, GPIO_PULLDOWN_ONLY);
             CHECK_EQ(gdo_deinit(), ESP_OK);
         }
     }
@@ -84,8 +80,9 @@ static void test_failed_rx_pullup_init_cleans_up_and_can_retry(void) {
     CHECK(motion_detect_timer == NULL);
     CHECK(door_position_sync_timer == NULL);
     CHECK(close_stop_verify_timer == NULL);
-    CHECK(fake_gpio_pullup[k_config.uart_rx_pin]); // Failed init reset both UART pins.
-    CHECK(fake_gpio_pullup[k_config.uart_tx_pin]);
+    CHECK_EQ(fake_gpio[k_config.uart_rx_pin].pull, GPIO_PULLUP_ONLY);
+    CHECK_EQ(fake_gpio[k_config.uart_tx_pin].mode, GPIO_MODE_OUTPUT);
+    CHECK_EQ(fake_gpio[k_config.uart_tx_pin].pad, 1);
     CHECK_EQ(gdo_start(record_cb, NULL), ESP_ERR_INVALID_STATE);
 
     fake_gpio_set_pull_mode_result = ESP_OK;
@@ -127,6 +124,55 @@ static void test_failed_verify_timer_init_cleans_up_and_can_retry(void) {
     CHECK_EQ(gdo_deinit(), ESP_OK);
 }
 
+/* On an inverted line (the transistor on a ratgdo) a high TX holds the wall line low: a
+ * Sec+ v1 button press. Deinit must leave TX driven at the UART idle level, and never let it
+ * leave that level on the way there. */
+static void check_deinit_parks_tx(bool invert, bool started, bool delete_keeps_pins) {
+    gdo_config_t config = k_config;
+    config.invert_uart = invert;
+    int idle = invert ? 0 : 1;
+    const fake_gpio_t *tx = &fake_gpio[config.uart_tx_pin];
+
+    fake_reset();
+    fake_uart_delete_keeps_pins = delete_keeps_pins;
+    CHECK_EQ(gdo_init(&config), ESP_OK);
+    if (started) {
+        CHECK_EQ(gdo_start(record_cb, NULL), ESP_OK);
+    }
+    CHECK_EQ(tx->uart_tx, true);
+    CHECK_EQ(tx->pad, idle);
+
+    int changes = tx->pad_changes;
+    CHECK_EQ(gdo_deinit(), ESP_OK);
+    CHECK_EQ(tx->pad_changes, changes);
+    CHECK_EQ(tx->uart_tx, false);
+    CHECK_EQ(tx->mode, GPIO_MODE_OUTPUT);
+    CHECK_EQ(tx->level, idle);
+    CHECK_EQ(tx->pull, invert ? GPIO_PULLDOWN_ONLY : GPIO_PULLUP_ONLY);
+
+    CHECK_EQ(gdo_init(&config), ESP_OK);
+    CHECK_EQ(tx->uart_tx, true);
+    CHECK_EQ(tx->pad, idle);
+    CHECK_EQ(gdo_deinit(), ESP_OK);
+}
+
+static void test_deinit_parks_tx_at_idle_level(void) {
+    for (int i = 0; i < 8; i++) {
+        check_deinit_parks_tx(i & 1, i & 2, i & 4);
+    }
+}
+
+static void test_tx_pull_failure_does_not_skip_teardown(void) {
+    start_v2();
+    fake_gpio_set_pull_mode_result = ESP_FAIL;
+    CHECK_EQ(gdo_deinit(), ESP_FAIL);
+    CHECK(!g_uart_driver_installed);
+    CHECK(gdo_event_queue == NULL);
+    CHECK_EQ(fake_gpio[g_config.uart_tx_pin].pad, 0);
+    fake_gpio_set_pull_mode_result = ESP_OK;
+    CHECK_EQ(gdo_init(&k_config), ESP_OK);
+}
+
 static void test_get_status_snapshots(void) {
     CHECK_EQ(gdo_get_status(NULL), ESP_ERR_INVALID_ARG);
     start_v2();
@@ -153,13 +199,17 @@ static void test_failed_close_verify_timer_init_cleans_up_and_can_retry(void) {
 
 static void test_failed_queue_init_cleans_up_close_verify_timer(void) {
     fake_queue_create_fail = true;
-    CHECK_EQ(gdo_init(&k_config), ESP_ERR_NO_MEM);
+    gdo_config_t config = k_config;
+    config.invert_uart = true;
+    CHECK_EQ(gdo_init(&config), ESP_ERR_NO_MEM);
+    CHECK_EQ(fake_gpio[config.uart_tx_pin].pad, 0);
     CHECK(close_stop_verify_timer == NULL);
     CHECK(motion_detect_timer == NULL);
     CHECK(door_position_sync_timer == NULL);
 
     fake_queue_create_fail = false;
     CHECK_EQ(gdo_init(&k_config), ESP_OK);
+    CHECK_EQ(fake_gpio[k_config.uart_tx_pin].pad, 1);
     CHECK_EQ(gdo_deinit(), ESP_OK);
     CHECK(close_stop_verify_timer == NULL);
 }
@@ -185,6 +235,29 @@ static void test_forced_smart_panel_sync_times_out_without_transmitting(void) {
     CHECK_EQ(g_status.protocol, GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL);
     CHECK_EQ(tx_queue_depth(), 0);
     CHECK_EQ(fake_tx_count, 0);
+}
+
+static void test_failed_v2_sync_does_not_leave_state_that_detects_v1_panel(void) {
+    start_gdo((gdo_test_opts_t){ .protocol = 0, .synced = false });
+
+    // Stale data without a confirmed V2 STATUS must not pass the next V1 detection.
+    g_status.protocol = GDO_PROTOCOL_SEC_PLUS_V2;
+    g_status.door = GDO_DOOR_STATE_CLOSED;
+    g_status.openings = 123;
+    g_openings_known = true;
+    g_status.paired_devices.total_all = 3;
+    gdo_sync_task(NULL);
+    CHECK(!g_status.synced);
+    CHECK_EQ(g_status.protocol, 0);
+    CHECK_EQ(g_status.door, GDO_DOOR_STATE_UNKNOWN);
+    CHECK_EQ(g_status.openings, 0);
+    CHECK(!g_openings_known);
+    CHECK_EQ(g_status.paired_devices.total_all, GDO_PAIRED_DEVICE_COUNT_UNKNOWN);
+
+    // The host's retry finds no V1 traffic and must not report a smart panel.
+    gdo_sync_task(NULL);
+    CHECK(!g_status.synced);
+    CHECK(g_status.protocol != GDO_PROTOCOL_SEC_PLUS_V1_WITH_SMART_PANEL);
 }
 
 static void test_persisted_rolling_code_and_client_id_are_used(void) {
@@ -444,11 +517,14 @@ RUN_TESTS(
     TEST(test_calls_before_init_or_start_are_rejected),
     TEST(test_deinit_resets_state_and_allows_reinit),
     TEST(test_failed_verify_timer_init_cleans_up_and_can_retry),
+    TEST(test_deinit_parks_tx_at_idle_level),
+    TEST(test_tx_pull_failure_does_not_skip_teardown),
     TEST(test_get_status_snapshots),
     TEST(test_failed_close_verify_timer_init_cleans_up_and_can_retry),
     TEST(test_failed_queue_init_cleans_up_close_verify_timer),
     TEST(test_set_protocol),
     TEST(test_forced_smart_panel_sync_times_out_without_transmitting),
+    TEST(test_failed_v2_sync_does_not_leave_state_that_detects_v1_panel),
     TEST(test_persisted_rolling_code_and_client_id_are_used),
     TEST(test_duration_and_interval_validation),
     TEST(test_open_and_close_durations_are_measured),
